@@ -27,5 +27,5 @@ removes the quirk.
 - Instruction handlers are stateless `Op`s registered into a `DecodeTable` through an `InsnSet`.
   They must raise `PpcException` before modifying state.
 - Public types are library API; see [Library API](docs/architecture.md#library-api).
-- Modules other than `core` do not depend on each other; see
-  [Modules](docs/architecture.md#modules).
+- Modules other than `core` do not depend on each other, but for the exceptions listed in
+  [Modules](docs/architecture.md#modules) (`emulator`, `app`, `ws-console`).

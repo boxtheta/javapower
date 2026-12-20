@@ -100,7 +100,8 @@ subprojects {
         shouldRunAfter tasks.named('test')
     }
     tasks.named('check') { dependsOn test27 }
-    if (name != 'core' && name != 'firmware-slof') {
+    // ws-console builds on platform alone (see its block below), so it takes core from there.
+    if (name != 'core' && name != 'firmware-slof' && name != 'ws-console') {
         dependencies { api project(':core') }
     }
 }
@@ -152,10 +153,18 @@ project(':emulator') {
         api project(':platform')
     }
 }
+// The WebSocket console server: its own artifact, so that embedders who want no network
+// listener do not get one. It needs only the CharBackend interface of platform.
+project(':ws-console') {
+    dependencies {
+        api project(':platform')
+    }
+}
 project(':app') {
     apply plugin: 'application'
     dependencies {
         implementation project(':emulator')
+        implementation project(':ws-console')
     }
     application { mainClass = 'org.boxtheta.javapower.app.Main' }
 }

@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>javapower consoles</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafafa; --fg: #1b1b1b; --muted: #666; --line: #ccc;
+          --term-bg: #111; --term-fg: #ddd; --accent: #2f6fdb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1b1b1b; --fg: #e8e8e8; --muted: #999; --line: #444; --term-bg: #000; }
+  }
+  body { margin: 0; padding: 12px 16px; background: var(--bg); color: var(--fg);
+         font: 14px/1.4 system-ui, sans-serif; }
+  h1 { font-size: 16px; margin: 0 0 8px; }
+  #consoles { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  #consoles button { font: inherit; padding: 3px 10px; border: 1px solid var(--line);
+                     border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
+  #consoles button.on { border-color: var(--accent); color: var(--accent); }
+  #status { color: var(--muted); margin-bottom: 6px; min-height: 1.4em; }
+  #term { background: var(--term-bg); color: var(--term-fg); margin: 0; padding: 8px;
+          height: calc(100vh - 140px); min-height: 200px; overflow: auto; white-space: pre-wrap;
+          word-break: break-all; font: 13px/1.3 ui-monospace, Menlo, Consolas, monospace;
+          border-radius: 4px; outline: none; }
+  #term:focus { box-shadow: 0 0 0 2px var(--accent); }
+  .note { color: var(--muted); font-size: 12px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>javapower consoles</h1>
+<div id="consoles"></div>
+<div id="status">Loading the console list...</div>
+<pre id="term" tabindex="0"></pre>
+<div class="note">A convenience, not a terminal emulator: escape sequences are stripped.
+Click the output and type; paste works too.</div>
+<script>
+"use strict";
+const token = new URLSearchParams(location.search).get("token");
+// Keep the token out of the address bar, history and screenshots once it is read.
+if (token !== null) history.replaceState(null, "", location.pathname);
+// The server reads "+" literally, so encode every value with encodeURIComponent.
+const withToken = (path, params) => {
+  const q = Object.entries(params || {});
+  if (token) q.push(["token", token]);
+  const s = q.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&");
+  return s ? path + "?" + s : path;
+};
+const term = document.getElementById("term");
+const status = document.getElementById("status");
+const list = document.getElementById("consoles");
+const MAX_TEXT = 200000;
+let ws = null, decoder = null, retry = null, delay = 1000;
+
+function show(msg) { status.textContent = msg; }
+
+// Append guest output: drop escape sequences, apply backspace and carriage return roughly.
+function append(text) {
+  text = text.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\x1b[()][0-9A-Za-z]/g, "")
+             .replace(/\x1b[=>78DEHMc]/g, "").replace(/\r\n/g, "\n");
+  let out = term.textContent;
+  for (const ch of text) {
+    if (ch === "\b") out = out.slice(0, -1);
+    else if (ch === "\r") { const nl = out.lastIndexOf("\n"); out = out.slice(0, nl + 1); }
+    else if (ch === "\x07" || ch === "\x00") continue;
+    else out += ch;
+  }
+  if (out.length > MAX_TEXT) out = out.slice(out.length - MAX_TEXT);
+  const atEnd = term.scrollTop + term.clientHeight >= term.scrollHeight - 4;
+  term.textContent = out;
+  if (atEnd) term.scrollTop = term.scrollHeight;
+}
+
+// Connect to console c; a reconnection asks for no replay and marks the gap instead.
+function connect(c, again) {
+  clearTimeout(retry);
+  if (ws) { ws.onclose = null; ws.close(1000); }
+  for (const b of list.children) b.classList.toggle("on", Number(b.dataset.index) === c.index);
+  if (!again) { term.textContent = ""; delay = 1000; }
+  decoder = new TextDecoder("utf-8");
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(proto + "//" + location.host + withToken(c.path, again ? { replay: "0" } : {}));
+  ws.binaryType = "arraybuffer";
+  const label = c.name ? c.name + " (" + c.index + ")" : "console " + c.index;
+  show("Connecting to " + label + "...");
+  ws.onopen = () => {
+    show("Connected to " + label + ".");
+    if (again) append("\n[reconnected: output while disconnected is missing]\n");
+    delay = 1000;
+    term.focus();
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") {
+      append(decoder.decode(new Uint8Array(e.data), { stream: true }));
+      return;
+    }
+    // Text frames are notices from the server.
+    let n = null;
+    try { n = JSON.parse(e.data); } catch (_) { /* not a notice */ }
+    if (n && typeof n.skipped === "number") {
+      decoder = new TextDecoder("utf-8");
+      append("\n[... " + n.skipped + " bytes of output skipped ...]\n");
+    }
+  };
+  ws.onclose = (e) => {
+    const why = " (" + e.code + (e.reason ? ": " + e.reason : "") + ")";
+    if (e.reason === "console closed") { show("The console of " + label + " was closed" + why + "."); return; }
+    show("Disconnected from " + label + why + "; reconnecting in " + delay / 1000 + " s.");
+    retry = setTimeout(() => connect(c, true), delay);
+    delay = Math.min(delay * 2, 10000);
+  };
+}
+
+function send(s) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(s));
+}
+
+const KEYS = { Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b",
+  ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D",
+  Home: "\x1b[H", End: "\x1b[F", Delete: "\x1b[3~", PageUp: "\x1b[5~", PageDown: "\x1b[6~" };
+
+term.addEventListener("keydown", (e) => {
+  // Leave the browser's copy and paste alone (Cmd+C/V, Ctrl+Shift+C/V).
+  if (e.metaKey || (e.ctrlKey && e.shiftKey && /^[cv]$/i.test(e.key))) return;
+  let s = null;
+  if (e.ctrlKey && !e.altKey && e.key.length === 1) {
+    const k = e.key.toUpperCase().charCodeAt(0);
+    if (k >= 64 && k <= 95) s = String.fromCharCode(k - 64);
+    else if (e.key === " ") s = "\x00";
+  } else if (KEYS[e.key] !== undefined) s = KEYS[e.key];
+  else if ([...e.key].length === 1) s = e.key;
+  if (s === null) return;
+  e.preventDefault();
+  send(s);
+});
+term.addEventListener("paste", (e) => {
+  e.preventDefault();
+  send((e.clipboardData.getData("text") || "").replace(/\r?\n/g, "\r"));
+});
+
+fetch(withToken("/consoles")).then((r) => {
+  if (!r.ok) throw new Error(r.status + " " + r.statusText);
+  return r.json();
+}).then((consoles) => {
+  if (consoles.length === 0) { show("This machine has no consoles on the server."); return; }
+  for (const c of consoles) {
+    const b = document.createElement("button");
+    b.dataset.index = c.index;
+    b.textContent = (c.name ? c.name : "console " + c.index) + (c.closed ? " (closed)" : "");
+    b.title = c.path + ", " + c.clients + " client(s) connected";
+    b.onclick = () => connect(c);
+    list.appendChild(b);
+  }
+  show("Choose a console.");
+  const first = consoles.find((c) => !c.closed);
+  if (first) connect(first);
+}).catch((e) => show("Could not list the consoles: " + e.message));
+</script>
+</body>
+</html>

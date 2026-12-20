@@ -52,6 +52,40 @@ first console. A machine has at most eight vtys, the number of `hvc` devices Lin
 needs a `CharBackend` of its own; a vty starts its backend in `startDevice` and closes it in
 `closeDevice` only if it was started, as the machine does for the first console.
 
+## WebSocket consoles
+
+`WsConsoleServer` (module `ws-console`) serves consoles over HTTP/1.1 and RFC 6455, with the JDK
+alone; [websocket-console.md](websocket-console.md) describes the protocol, limits and security
+rules, which are rhyp's, so that one client and one page serve both emulators.
+
+- Threads: an accept thread waits on a selector for the non-blocking listening socket (so an
+  interrupt cannot close it, and an error taking one connection ends only that connection); each
+  connection has a thread that reads the request and then the client's frames, and a WebSocket
+  also a writer thread. The socket is non-blocking and registered with two selectors, one per
+  direction, so that each side waits with its own timeout (request head, stall, closing
+  handshake) and `shutDown` from any thread ends both. All are daemon threads named
+  `javapower-ws-...`; `close` joins them.
+- The reader (`FrameReader`) checks each frame header against RFC 6455 and the message limit
+  before it reads the payload, which it copies out of a fixed 16 KiB buffer or reads straight
+  into the message, grown by doubling up to `maxMessage`: memory and work are bounded by the
+  limits and linear in the data, however the client declares or splits it.
+- A `WsConsole` is a `CharBackend`. `write` (on a CPU thread) appends to the scrollback and to
+  each client's bounded queue under the console's output lock and returns; it never touches a
+  socket. Input is delivered to the machine's sink on the connection threads, as any backend's
+  input arrives on its own threads; `close` waits for deliveries in progress on other threads,
+  so the sink is never called after it returns, except by calls that are themselves inside a
+  `close` of some console or the server: a close made from a sink parks every sink call its
+  thread is making, on every console, so sinks may close any consoles (a whole machine) and the
+  server without waiting for each other. `WsConsoleServer.close` from outside a connection
+  thread returns only when all the server's threads have ended, including one an earlier close
+  from its own sink could not wait for.
+- The reader (`FrameReader`) hands a message to the sink in the array it was assembled in and
+  checks text for UTF-8 in place, so a message costs about twice its size in allocation and at
+  most 1.5 times `maxMessage` held at once.
+- `TeeCharBackend` (in `platform`) puts one console on several backends; the CLI uses it for the
+  first console (standard input and output plus the server) and for `--console tcp:` consoles
+  when `--ws` is given.
+
 ## SCSI devices and removable media
 
 The v-scsi adapter (`VScsi`) carries SRP over the CRQ and hands each command to a `ScsiTarget`;
@@ -87,15 +121,24 @@ inside the H_SEND_CRQ that carries it, under the adapter's device lock.
 | `core` | `org.boxtheta.javapower.core` | Shared contracts: `CpuState`, `Op`, `DecodeTable`, `GuestMemory`, `PhysicalMemory`, `MmioBus` (with `MmioRegion` and `MmioHandler`), `Hypervisor`, `PpcException`, `Msr`, `Spr`. Every other module builds on these, so change them with care. |
 | `cpu-int` | `org.boxtheta.javapower.cpu` | Integer/branch/system instructions, run loop, JIT, interrupt delivery, timebase/decrementer, radix MMU. |
 | `cpu-fpvec` | `org.boxtheta.javapower.fpvec` | Software float, FP, VMX (Altivec), VSX, DFP instructions. |
-| `platform` | `org.boxtheta.javapower.papr` | Machine, device tree, hcalls, RTAS, XICS, VIO devices, PCI devices and the virtio PCI transport, disk backends. |
+| `platform` | `org.boxtheta.javapower.papr` | Machine, device tree, hcalls, RTAS, XICS, VIO devices, PCI devices and the virtio PCI transport, disk and console backends. |
 | `emulator` | `org.boxtheta.javapower` | The embedding entry point: one artifact that pulls in the CPU and platform modules. |
 | `app` | `org.boxtheta.javapower.app` | CLI and integration wiring. |
 | `firmware-slof` | `org.boxtheta.javapower.firmware.slof` | The SLOF image (gzip resource, built by `firmware-build/`) and `SlofFirmware`. |
+| `ws-console` | `org.boxtheta.javapower.wsconsole` | The WebSocket console server (`WsConsoleServer`, `WsConsole`); see [WebSocket consoles](#websocket-consoles). |
 
 `cpu-int`, `cpu-fpvec` and `platform` depend only on `core`, never on each other; `emulator`
 combines them and `app` depends on everything. `firmware-slof` has no dependencies at all (the JDK
 decompresses the image), and no library module depends on it: only `app` and tests do. Embedders
 pass `SlofFirmware.image()` to `MachineConfig.firmware`; there is no default firmware.
+
+`ws-console` is the one other exception: it depends on `platform`, for the `CharBackend`
+interface its consoles implement and nothing else, and only `app` depends on it. It is a module
+of its own, not part of `platform` or `emulator`, so that an embedder who wants no network
+listener does not get an HTTP and WebSocket server (code and attack surface) in its dependencies;
+rhyp keeps the same server behind an off-by-default feature for that reason. Moving `CharBackend`
+to `core` instead would have broken the library API. The server knows nothing of the pseries
+machine, so any machine whose devices take a `CharBackend` can use it.
 
 ## Memory-mapped I/O
 

@@ -5,6 +5,7 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet6Address;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,6 +24,7 @@ import org.boxtheta.javapower.core.CpuState;
 import org.boxtheta.javapower.core.Spr;
 import org.boxtheta.javapower.cpu.Interpreter;
 import org.boxtheta.javapower.firmware.slof.SlofFirmware;
+import org.boxtheta.javapower.papr.CharBackend;
 import org.boxtheta.javapower.papr.DatagramNetBackend;
 import org.boxtheta.javapower.papr.Machine;
 import org.boxtheta.javapower.papr.MachineConfig;
@@ -30,8 +32,12 @@ import org.boxtheta.javapower.papr.NetBackend;
 import org.boxtheta.javapower.papr.PaprLog;
 import org.boxtheta.javapower.papr.ScsiDisk;
 import org.boxtheta.javapower.papr.StdioCharBackend;
+import org.boxtheta.javapower.papr.TeeCharBackend;
 import org.boxtheta.javapower.papr.VirtioPciDevice;
 import org.boxtheta.javapower.papr.VirtioRng;
+import org.boxtheta.javapower.wsconsole.WsConsole;
+import org.boxtheta.javapower.wsconsole.WsConsoleOptions;
+import org.boxtheta.javapower.wsconsole.WsConsoleServer;
 
 /** Command-line front end: boots a pseries guest with the console on stdin/stdout. */
 public final class Main {
@@ -41,24 +47,28 @@ public final class Main {
     private static final long DETERMINISTIC_SEED = 1;
     private static final Instant DETERMINISTIC_TIME = Instant.parse("2026-01-01T00:00:00Z");
 
-    private static final String USAGE = "usage: javapower [--ram MiB] [--smp n] [--firmware slof.bin] [--disk img]"
+    static final String USAGE = "usage: javapower [--ram MiB] [--smp n] [--firmware slof.bin] [--disk img]"
             + " [--disk4k img] [--cdrom iso|empty] [--removable img|empty]... [--media tcp:[host:]port]"
             + " [--clock-scale f] [--deterministic] [--icount-shift n]"
             + " [--max-insns n] [--log-interrupts] [--status-secs n] [--jit off|blocks|regions] [--no-code-sharing]"
             + " [--persistent] [--load-state file] [--save-state file]"
-            + " [--console tcp:[host:]port[,name=NAME]]..."
+            + " [--console tcp:[host:]port[,name=NAME] | --console ws[,name=NAME]]..."
+            + " [--ws [host:]port[,token=T][,origin=O]...]"
             + " [--net dgram,local=host:port,remote=host:port[,mac=xx:xx:xx:xx:xx:xx] | --net none[,mac=...]]"
             + " [--virtio-rng] [--test-mmio addr]";
 
     public static void main(String[] args) throws Exception {
-        MachineConfig cfg = new MachineConfig().console(new StdioCharBackend())
-                .logSink(PaprLog.printTo(System.err));
+        StdioCharBackend stdio = new StdioCharBackend();
+        MachineConfig cfg = new MachineConfig().console(stdio).logSink(PaprLog.printTo(System.err));
         // Consoles after the first; closed at exit (the machine closes those it started).
         java.util.List<SocketConsole> sockets = new java.util.ArrayList<>();
         // The media control port of --media, if any; closed at exit.
         java.util.List<MediaControl> media = new java.util.ArrayList<>();
+        // The WebSocket console server of --ws, if any; closed last, after the machine has closed
+        // its consoles.
+        java.util.List<WsConsoleServer> ws = new java.util.ArrayList<>();
         try {
-            run(args, cfg, sockets, media);
+            run(args, cfg, stdio, sockets, media, ws);
         } finally {
             for (SocketConsole c : sockets) {
                 c.close();
@@ -66,11 +76,15 @@ public final class Main {
             for (MediaControl c : media) {
                 c.close();
             }
+            for (WsConsoleServer w : ws) {
+                w.close();
+            }
         }
     }
 
-    private static void run(String[] args, MachineConfig cfg, java.util.List<SocketConsole> sockets,
-            java.util.List<MediaControl> media) throws Exception {
+    private static void run(String[] args, MachineConfig cfg, StdioCharBackend stdio,
+            java.util.List<SocketConsole> sockets, java.util.List<MediaControl> media,
+            java.util.List<WsConsoleServer> ws) throws Exception {
         Interpreter.Clock clock = Interpreter.Clock.WALL;
         long maxInsns = Long.MAX_VALUE;
         int icountShift = 0;
@@ -88,6 +102,10 @@ public final class Main {
         // The drives with removable media, CD-ROMs included, for --media and the guest's eject.
         java.util.List<MachineConfig.Disk> drives = new java.util.ArrayList<>();
         int virtioRngs = 0;
+        // The --console consoles in command-line order, which is the order of their unit addresses.
+        java.util.List<ConsoleSlot> consoles = new java.util.ArrayList<>();
+        // --ws, if given; the server is started only once the whole command line has been read.
+        WsSpec wsSpec = null;
         try {
             for (int i = 0; i < args.length; i++) {
                 switch (args[i]) {
@@ -138,7 +156,14 @@ public final class Main {
                         }
                     }
                     case "--no-code-sharing" -> shareCode = false;
-                    case "--console" -> sockets.add(addConsole(cfg, args[++i]));
+                    case "--console" -> consoles.add(addConsole(cfg, args[++i]));
+                    case "--ws" -> {
+                        String spec = args[++i];
+                        if (wsSpec != null) {
+                            throw new IllegalArgumentException("--ws takes [host:]port[,token=T][,origin=O]..., once");
+                        }
+                        wsSpec = WsSpec.parse(spec);
+                    }
                     case "--net" -> addNetwork(cfg, args[++i]);
                     case "--test-mmio" -> {
                         long base = Long.decode(args[++i]);
@@ -155,6 +180,10 @@ public final class Main {
             if (clock == Interpreter.Clock.DETERMINISTIC && (smp != 1 || clockScale != 1.0)) {
                 throw new IllegalArgumentException("--deterministic needs --smp 1 and no --clock-scale");
             }
+            if (wsSpec == null && consoles.stream().anyMatch(c -> c.spec.ws())) {
+                throw new IllegalArgumentException("--console ws needs --ws");
+            }
+            setUpConsoles(cfg, stdio, consoles, wsSpec, sockets, ws);
         } catch (RuntimeException e) {
             System.err.println("javapower: " + e.getMessage());
             System.err.println(USAGE);
@@ -409,37 +438,217 @@ public final class Main {
         }
     }
 
+    /** A {@code --console} specification: {@code tcp:[host:]port[,name=NAME]} or {@code ws[,name=NAME]}. */
+    record ConsoleSpec(boolean ws, String address, String name) {
+        static ConsoleSpec parse(String spec) {
+            // Empty parts are kept, so that a stray comma is an unknown option as in rhyp.
+            String[] parts = spec.split(",", -1);
+            boolean ws = parts[0].equals("ws");
+            if (!ws && !parts[0].startsWith("tcp:")) {
+                throw new IllegalArgumentException(
+                        "--console takes tcp:[host:]port[,name=NAME] or ws[,name=NAME], got " + spec);
+            }
+            String name = null;
+            for (int k = 1; k < parts.length; k++) {
+                if (!parts[k].startsWith("name=")) {
+                    throw new IllegalArgumentException("--console: unknown option " + parts[k]);
+                }
+                name = parts[k].substring(5);
+            }
+            return new ConsoleSpec(ws, ws ? null : parts[0].substring(4), name);
+        }
+    }
+
     /**
      * {@code --console tcp:[host:]port[,name=NAME]}: another console, on a TCP port (loopback
-     * unless a host is given), optionally named.
+     * unless a host is given), optionally named; or {@code --console ws[,name=NAME]}: another
+     * console only the WebSocket server of {@code --ws} reaches. The console takes its unit
+     * address now; its backend (and the TCP port) and its name come once the whole command line
+     * has been read ({@link #setUpConsoles}).
      */
-    private static SocketConsole addConsole(MachineConfig cfg, String spec) {
-        String[] parts = spec.split(",");
-        if (!parts[0].startsWith("tcp:")) {
-            throw new IllegalArgumentException("--console takes tcp:[host:]port[,name=NAME], got " + spec);
+    static ConsoleSlot addConsole(MachineConfig cfg, String spec) {
+        ConsoleSlot slot = new ConsoleSlot(ConsoleSpec.parse(spec), spec);
+        slot.console = cfg.addConsole(slot);
+        slot.unitAddress = slot.console.unitAddress();
+        return slot;
+    }
+
+    /**
+     * Give the consoles their backends once the command line has been read, in command-line
+     * order: first the WebSocket server of {@code wsSpec}, if any, with the first console (which
+     * stays on standard input and output) as {@code /console/0}; then each {@code --console}, a
+     * TCP console listening on its port (and also on the server when there is one) or a console
+     * on the server only. The server, the TCP consoles and the lines saying where each is go in
+     * that order, so the server's console numbers follow the unit addresses. Each console is
+     * named (for the guest) after it is registered with the server, so a name two consoles share
+     * is reported by the server, as in rhyp. Returns the first console's backend.
+     */
+    static CharBackend setUpConsoles(MachineConfig cfg, StdioCharBackend stdio, java.util.List<ConsoleSlot> consoles,
+            WsSpec wsSpec, java.util.List<SocketConsole> sockets, java.util.List<WsConsoleServer> ws) {
+        WsConsoleServer server = null;
+        CharBackend first = stdio;
+        if (wsSpec != null) {
+            server = startWs(wsSpec);
+            ws.add(server);
+            first = new TeeCharBackend(stdio, server.addConsole());
+            cfg.console(first);
         }
-        String name = null;
-        for (int k = 1; k < parts.length; k++) {
-            if (!parts[k].startsWith("name=")) {
-                throw new IllegalArgumentException("--console: unknown option " + parts[k]);
+        for (ConsoleSlot c : consoles) {
+            String name = c.spec.name();
+            String label = name == null ? "" : " (" + name + ")";
+            if (c.spec.ws()) {
+                WsConsole w = server.addConsole(name);
+                c.bind(w);
+                c.console.name(name);
+                System.err.printf("[javapower] console vty@%x%s on WebSocket %s%n", c.unitAddress, label, w.path());
+                continue;
             }
-            name = parts[k].substring(5);
+            SocketConsole s;
+            try {
+                s = new SocketConsole(c.spec.address());
+            } catch (IOException | RuntimeException e) {
+                throw new IllegalArgumentException("--console " + c.text + ": cannot listen: " + e.getMessage(), e);
+            }
+            sockets.add(s);
+            c.bind(server == null ? s : new TeeCharBackend(s, server.addConsole(name)));
+            c.console.name(name);
+            System.err.printf("[javapower] console vty@%x%s on %s%n", c.unitAddress, label, s.address());
         }
-        SocketConsole s;
+        return first;
+    }
+
+    /** A {@code --ws [host:]port[,token=T][,origin=O]...} specification. */
+    record WsSpec(String spec, String host, int port, String token, java.util.List<String> origins) {
+        static WsSpec parse(String spec) {
+            // Empty parts are kept, so that a stray comma is an unknown option as in rhyp.
+            String[] parts = spec.split(",", -1);
+            String addr = parts[0];
+            int colon = addr.lastIndexOf(':');
+            String host = colon < 0 ? "127.0.0.1" : addr.substring(0, colon);
+            String portText = colon < 0 ? addr : addr.substring(colon + 1);
+            if (host.startsWith("[") && host.endsWith("]") && host.length() >= 2) {
+                host = host.substring(1, host.length() - 1);
+            }
+            int port;
+            try {
+                port = Integer.parseInt(portText);
+            } catch (NumberFormatException e) {
+                port = -1;
+            }
+            if (port < 0 || port > 0xffff) {
+                throw new IllegalArgumentException("--ws: not a port: " + portText);
+            }
+            String token = null;
+            java.util.List<String> origins = new java.util.ArrayList<>();
+            for (int k = 1; k < parts.length; k++) {
+                String p = parts[k];
+                if (p.startsWith("token=")) {
+                    if (p.length() == 6) {
+                        throw new IllegalArgumentException("--ws: the token is empty");
+                    }
+                    token = p.substring(6);
+                } else if (p.startsWith("origin=")) {
+                    origins.add(p.substring(7));
+                } else {
+                    throw new IllegalArgumentException("--ws: unknown option " + p);
+                }
+            }
+            return new WsSpec(spec, host.isEmpty() ? "127.0.0.1" : host, port, token, java.util.List.copyOf(origins));
+        }
+    }
+
+    /** Start the WebSocket console server of {@code --ws}. */
+    static WsConsoleServer startWs(WsSpec w) {
+        WsConsoleOptions o = new WsConsoleOptions().token(w.token());
+        for (String origin : w.origins()) {
+            o.allowOrigin(origin);
+        }
+        WsConsoleServer server;
         try {
-            s = new SocketConsole(parts[0].substring(4));
+            server = WsConsoleServer.bind(w.host(), w.port(), o);
         } catch (IOException | RuntimeException e) {
-            throw new IllegalArgumentException("--console " + spec + ": cannot listen: " + e.getMessage(), e);
+            throw new IllegalArgumentException("--ws " + w.spec() + ": cannot listen: " + e.getMessage(), e);
         }
-        try {
-            MachineConfig.Console c = cfg.addConsole(s).name(name);
-            System.err.printf("[javapower] console vty@%x%s on %s%n", c.unitAddress(),
-                    name == null ? "" : " (" + name + ")", s.address());
-        } catch (RuntimeException e) {
-            s.close();
-            throw e;
+        // The bound address, an IP address even when --ws named the host.
+        InetSocketAddress addr = server.localAddress();
+        System.err.println("[javapower] WebSocket console server on " + addressText(addr));
+        String warning = wsWarning(w, addr);
+        if (warning != null) {
+            System.err.println(warning);
         }
-        return s;
+        return server;
+    }
+
+    /** The shortest token {@code --ws} takes without a warning when it listens beyond loopback. */
+    static final int MIN_TOKEN_LENGTH = 16;
+
+    /**
+     * The warning for a server reachable from other hosts without a token or with a short one,
+     * or null. The warning does not repeat the token.
+     */
+    static String wsWarning(WsSpec w, InetSocketAddress bound) {
+        if (bound.getAddress().isLoopbackAddress()) {
+            return null;
+        }
+        if (w.token() == null) {
+            return "[javapower] warning: --ws " + w.spec() + " has no token and is reachable from other hosts: a"
+                    + " console is usually a root shell; requests that name this host by a host name get 403 unless"
+                    + " --ws adds origin=http://<host>:" + bound.getPort() + " or a token";
+        }
+        if (w.token().codePointCount(0, w.token().length()) < MIN_TOKEN_LENGTH) {
+            return "[javapower] warning: the --ws token is shorter than " + MIN_TOKEN_LENGTH + " characters and the"
+                    + " server is reachable from other hosts, which may try tokens without limit: use at least "
+                    + MIN_TOKEN_LENGTH + " random characters (openssl rand -hex 16)";
+        }
+        return null;
+    }
+
+    /**
+     * {@code a} as {@code address:port}, with an IPv6 address in brackets and in its shortest form
+     * (RFC 5952: lower case, no leading zeros, the longest run of two or more zero groups as
+     * {@code ::}).
+     */
+    static String addressText(InetSocketAddress a) {
+        if (!(a.getAddress() instanceof Inet6Address v6)) {
+            return a.getAddress().getHostAddress() + ":" + a.getPort();
+        }
+        byte[] b = v6.getAddress();
+        int[] g = new int[8];
+        for (int k = 0; k < 8; k++) {
+            g[k] = ((b[2 * k] & 0xff) << 8) | (b[2 * k + 1] & 0xff);
+        }
+        int bestStart = -1;
+        int bestLen = 1;
+        for (int k = 0; k < 8; ) {
+            if (g[k] != 0) {
+                k++;
+                continue;
+            }
+            int start = k;
+            while (k < 8 && g[k] == 0) {
+                k++;
+            }
+            if (k - start > bestLen) {
+                bestStart = start;
+                bestLen = k - start;
+            }
+        }
+        StringBuilder sb = new StringBuilder("[");
+        for (int k = 0; k < 8; k++) {
+            if (k == bestStart) {
+                sb.append("::");
+                k += bestLen - 1;
+                continue;
+            }
+            if (k > 0 && k != bestStart + bestLen) {
+                sb.append(':');
+            }
+            sb.append(Integer.toHexString(g[k]));
+        }
+        if (v6.getScopeId() != 0) {
+            sb.append('%').append(v6.getScopeId());
+        }
+        return sb.append("]:").append(a.getPort()).toString();
     }
 
     /** A state file, gunzipped if its name ends in .gz. */

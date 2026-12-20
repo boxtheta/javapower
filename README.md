@@ -97,7 +97,9 @@ class Boot {
   overlays, the NVRAM file, the console backends and the network backends. It is idempotent.
 
 `BufferCharBackend` (in-memory, for tests and scripting) and `StdioCharBackend` (standard input
-and output) are ready-made console backends.
+and output) are ready-made console backends; `TeeCharBackend` puts one console on several
+backends at once (output to each, input from any). The `javapower-ws-console` artifact serves
+consoles over WebSocket; see [WebSocket consoles](#websocket-consoles).
 
 ### More consoles
 
@@ -186,6 +188,36 @@ them differently:
 
   FreeBSD takes input from a console as soon as it arrives and drops it while the device is not
   open, so a program opens the device before the host sends anything.
+
+### WebSocket consoles
+
+The `javapower-ws-console` artifact (package `org.boxtheta.javapower.wsconsole`) serves consoles
+over WebSocket, to a browser (a built-in page at `/`) or any WebSocket client. It is a separate
+artifact, so an embedder who wants no network listener does not get one, and it depends only on
+`javapower-platform`. Each console registered with the server is a `CharBackend`:
+
+```java
+try (WsConsoleServer server = WsConsoleServer.bind("127.0.0.1", 8023,
+        new WsConsoleOptions().token("9f86d081884c7d65a3c1"))) {
+    cfg.console(new TeeCharBackend(new StdioCharBackend(), server.addConsole()));   // /console/0
+    cfg.addConsole(server.addConsole("oc2.rpc.0")).name("oc2.rpc.0");   // /console/1, /console/oc2.rpc.0
+    try (Emulator emu = new Emulator(cfg)) {
+        emu.run();
+    }
+}
+```
+
+- Clients connect to `ws://127.0.0.1:8023/console/0` (or `/console/oc2.rpc.0`) with the token as
+  `Authorization: Bearer ...` or `?token=...`; all of a console's clients see its output, and
+  input from any of them goes to the guest. Guest output never waits for a client: a slow one
+  skips output and is told how much.
+- The server has an accept thread and threads per connection, all daemon threads named
+  `javapower-ws-...`; `close()` (after the machine) ends them and the listening socket. A closed
+  console cannot be started again, and consoles are never removed: a second machine needs
+  consoles of its own.
+- A console is usually a root shell. Keep the server on a loopback address, use a token, and read
+  [docs/websocket-console.md](docs/websocket-console.md), which describes the protocol, the
+  limits and the defences against web pages, before listening anywhere else.
 
 ### Removable media
 
@@ -592,7 +624,8 @@ app/build/install/app/bin/app [--ram MiB] [--smp n] [--firmware slof.bin] [--dis
     [--clock-scale f] [--deterministic] [--icount-shift n]
     [--max-insns n] [--log-interrupts] [--status-secs n] [--jit off|blocks|regions]
     [--no-code-sharing] [--persistent] [--load-state file] [--save-state file]
-    [--console tcp:[host:]port[,name=NAME]]... [--net spec]... [--virtio-rng] [--test-mmio addr]
+    [--console tcp:[host:]port[,name=NAME] | --console ws[,name=NAME]]...
+    [--ws [host:]port[,token=T][,origin=O]...] [--net spec]... [--virtio-rng] [--test-mmio addr]
 ```
 
 | Flag | Meaning |
@@ -616,6 +649,8 @@ app/build/install/app/bin/app [--ram MiB] [--smp n] [--firmware slof.bin] [--dis
 | `--load-state file` | Continue the machine saved in `file` (gzipped if the name ends in `.gz`); give the same hardware options |
 | `--save-state file` | When the guest is stopped by `--max-insns`, SIGTERM or SIGINT, save the machine to `file` |
 | `--console tcp:[host:]port[,name=NAME]` | Another console (`addConsole`), on a TCP port of the loopback address or of `host`; repeat for more. One client at a time; the guest's output is dropped while none is connected. Give the same ones to `--load-state` |
+| `--console ws[,name=NAME]` | Another console, reachable only through the `--ws` server; repeat for more. Needs `--ws` |
+| `--ws [host:]port[,token=T][,origin=O]...` | Serve every console over WebSocket on `host` (default 127.0.0.1; IPv6 in brackets) and `port` (0: a free one): the first console, which stays on stdin/stdout, is `/console/0`, the `--console` ones follow in the order given, and a named one is also `/console/NAME`; `http://host:port/` is a page with a terminal view. `token=T` requires the token `T` on every request; `origin=O` allows web pages of origin `O`. `0.0.0.0` listens on IPv4 only, `[::]` on IPv6 and IPv4. Nothing listens unless the whole command line is valid. Listening beyond loopback without a token, or with one shorter than 16 characters, is warned about. See [docs/websocket-console.md](docs/websocket-console.md) |
 | `--net dgram,local=host:port,remote=host:port[,mac=addr]` | Add a network device whose frames travel as UDP datagrams: received at `local`, sent to `remote` (QEMU's `-netdev dgram` format; see below). Repeat for more devices |
 | `--net none[,mac=addr]` | Add a network device connected to nothing |
 | `--virtio-rng` | Add a virtio-rng PCI device (`virtio-rng-pci`) in the next free PCI slot; give it twice for two. Its bytes served are reported at exit |
@@ -630,7 +665,9 @@ gives the guest QEMU's user-mode network, with DHCP and a way out to the host.
 
 The console is on stdin/stdout, and `--console` adds more on TCP ports (for example
 `nc 127.0.0.1 port`; see [More consoles](#more-consoles) for finding them in the guest). The TCP
-console is part of the CLI, not of the library. Diagnostics and the exit summary (including unimplemented
+console is part of the CLI, not of the library. `--ws` puts every console on a WebSocket server as
+well, and `--console ws` adds consoles only it reaches (for example
+`websocat --binary -H 'Authorization: Bearer T' ws://127.0.0.1:8023/console/1`). Diagnostics and the exit summary (including unimplemented
 instructions, hypercalls and RTAS calls) go to stderr. Guest RAM counts against the JVM's direct
 memory limit on Java 22 and later, and against its heap on Java 21 (see [Embedding](#embedding));
 for large `--ram` values raise the limit in `JAVA_OPTS`, e.g.
@@ -676,6 +713,7 @@ in public API.
 
 ```
 gradle :core:test :platform:test :emulator:test   # unit and machine tests
+gradle :ws-console:test :app:test                 # WebSocket console server, CLI options
 gradle :cpu-int:test :cpu-fpvec:test              # instruction tests
 gradle :app:installDist                           # CLI in app/build/install/app
 gradle publishToMavenLocal                        # library artifacts
@@ -687,7 +725,8 @@ run the guest checks and rebuild the firmware.
 Modules: `core` (shared contracts), `cpu-int` (integer, branch, system instructions, MMU, run
 loop), `cpu-fpvec` (floating point, VMX, VSX), `platform` (machine model, hypercalls, RTAS,
 devices), `emulator` (the embedding entry point), `app` (the CLI), `firmware-slof` (the SLOF
-image; depends on nothing else here, and only `app` and tests depend on it).
+image; depends on nothing else here, and only `app` and tests depend on it), `ws-console` (the
+WebSocket console server; depends on `platform` only, and of the modules here only `app` uses it).
 
 The machine model and module layout are described in [docs/architecture.md](docs/architecture.md);
 conventions for changes are in [CONTRIBUTING.md](CONTRIBUTING.md). Behaviour that works around a

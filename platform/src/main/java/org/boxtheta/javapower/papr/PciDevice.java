@@ -550,6 +550,10 @@ public abstract class PciDevice {
     void pump() {
     }
 
+    /** Called once after a load, before {@link #pump} or any CPU runs (for the transports in this package). */
+    void reserveAfterLoad() {
+    }
+
     /** The device joined a machine (for the transports in this package). */
     void attached(Phb p) {
     }

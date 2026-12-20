@@ -505,12 +505,19 @@ final class LoadStore {
         long ra = atomicRa(s, ea, false);
         Interpreter in = Interpreter.of(s);
         // Under the lock stqcx holds, so the two halves are one value with respect to stqcx.
+        // Storage is read once: the reservation holds the value the registers get.
+        long first;
+        long second;
         synchronized (in.domain.wideAtomicLock) {
-            loadQuad(s, ea, rtp);
-            // The observed value is the quadword in storage order: first and second doubleword.
-            s.resVal = s.mem.read64(ea);
-            in.resValLo = s.mem.read64(ea + 8);
+            first = s.mem.read64(ea);
+            second = s.mem.read64(ea + 8);
         }
+        boolean le = s.littleEndian();
+        s.gpr[rtp] = le ? second : first;
+        s.gpr[rtp + 1] = le ? first : second;
+        // The observed value is the quadword in storage order: first and second doubleword.
+        s.resVal = first;
+        in.resValLo = second;
         s.resValid = true;
         s.resAddr = ra;
         s.resLen = 16;

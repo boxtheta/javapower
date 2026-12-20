@@ -176,7 +176,12 @@ public final class Interpreter {
     /** Set by {@code wait}: idle until an interrupt is pending. */
     boolean waiting;
 
-    /** DETERMINISTIC clock only: virtual nanoseconds per instruction = {@code 1 << icountShift}. */
+    /**
+     * DETERMINISTIC clock only: virtual nanoseconds per instruction = {@code 1 << icountShift}.
+     * Set it before the CPU first runs and before a saved state is loaded: loading computes the
+     * timebase offset and the decrementer deadlines with the value it has then, so changing it
+     * afterwards makes the guest's timebase jump.
+     */
     public volatile int icountShift = 0;
     /** Optional per-instruction hook; null for full speed. */
     public volatile TraceHook trace;

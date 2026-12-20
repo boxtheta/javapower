@@ -460,11 +460,13 @@ public final class MachineConfig {
      * Add a console after the first: another spapr-vty on {@code backend}, with the next unit
      * address of the VIO devices (the first added VIO device of any kind gets 0x71000003, see
      * {@link #addVioDevice}). Linux numbers the vty consoles after the first {@code /dev/hvc1},
-     * {@code /dev/hvc2} and so on in unit address order, which is the order they were added;
-     * FreeBSD names them {@code /dev/ttyu1}, {@code /dev/ttyu2} and so on (and
-     * {@code /dev/cuau1}, ...) in the same order. {@link Console#name} gives one a name the guest
-     * can look up instead. The first console ({@link #console}) stays the console of the firmware
-     * and the operating system.
+     * {@code /dev/hvc2} and so on in unit address order, which is the order they were added.
+     * FreeBSD numbers every console, the first included, the other way round, as SLOF lists the
+     * vty nodes in reverse: the console added last is {@code /dev/ttyu0} (and
+     * {@code /dev/cuau0}), the one added before it {@code /dev/ttyu1}, and so on, and the first
+     * console has the highest number. {@link Console#name} gives one a name the guest can look
+     * up instead. The first console ({@link #console}) stays the console of the firmware and the
+     * operating system.
      *
      * <p>The machine owns the backend as it does the first console's: it calls
      * {@link CharBackend#start} once while it is constructed, after the first console's, and

@@ -215,6 +215,28 @@ class DeviceTreeTest {
         compare("", Fdt.parse(Rig.resource("cas-freebsd.dtb")), Fdt.parse(blob));
     }
 
+    /**
+     * The buffer size is unsigned, as QEMU's target_ulong: a size with the top bit set is a large
+     * buffer, not a negative one. Below the 4-byte header the machine stops; a tree larger than
+     * the rest of the buffer does too.
+     */
+    @Test
+    void casBufferSizeIsUnsigned() {
+        for (long size : new long[] {-1L, Long.MIN_VALUE + 4, Long.MIN_VALUE, CAS_BUF_SIZE}) {
+            Rig r = twoGig();
+            writeCasVector(r, false, FREEBSD_OV5);
+            assertEquals(H.SUCCESS, r.hcall(H.KVMPPC_H_CAS, CAS_VEC, CAS_BUF, size), Long.toHexString(size));
+            assertEquals(Machine.ShutdownReason.NONE, r.m.shutdownReason());
+            assertEquals(1, r.mem.read32be(CAS_BUF));
+        }
+        for (long size : new long[] {3, 4, 5 + 4}) {
+            Rig r = twoGig();
+            writeCasVector(r, false, FREEBSD_OV5);
+            assertEquals(size < 4 ? H.PARAMETER : H.NO_MEM, r.hcall(H.KVMPPC_H_CAS, CAS_VEC, CAS_BUF, size));
+            assertEquals(Machine.ShutdownReason.FATAL, r.m.shutdownReason());
+        }
+    }
+
     @Test
     void casRejectsXiveAndReportsMissingVectors() {
         Rig r = twoGig();

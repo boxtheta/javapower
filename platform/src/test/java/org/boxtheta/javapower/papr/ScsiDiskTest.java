@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import org.boxtheta.javapower.core.StateFormatException;
+import org.boxtheta.javapower.core.StateInput;
+import org.boxtheta.javapower.core.StateOutput;
 import org.junit.jupiter.api.Test;
 
 /** The SCSI disk and CD-ROM command set, with responses as QEMU's hw/scsi/scsi-disk.c builds them. */
@@ -95,6 +99,43 @@ class ScsiDiskTest {
         // Without saved sense: NO SENSE.
         r = run(d, 0x03, 1, 0, 0, 8, 0);
         assertArrayEquals(new byte[] {0x72, 0, 0, 0, 0, 0, 0, 0}, r.data);
+    }
+
+    /**
+     * A saved state whose sense data is too short is refused and leaves the drive as it was, so
+     * what may follow a failed load (a medium change, a reset) works on the drive's own state.
+     */
+    @Test
+    void shortSenseInAStateChangesNothing() throws Exception {
+        ScsiDisk d = cd(16);
+        assertEquals(5, run(d, 0xff).key()); // ILLEGAL REQUEST, kept for REQUEST SENSE
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        StateOutput so = new StateOutput(bo);
+        so.record("SCSI", o -> {
+            o.writeInt(d.id());
+            o.writeInt(d.lun());
+            StateOutput.writeBytes(o, new byte[3]); // unit attention
+            StateOutput.writeBytes(o, new byte[3]); // saved sense
+            o.writeBoolean(true); // the saved sense is a unit attention
+            o.writeBoolean(true); // tray open
+            o.writeBoolean(true); // tray locked
+        });
+        so.finish();
+        StateInput.Record rec = new StateInput(new ByteArrayInputStream(bo.toByteArray())).record("SCSI");
+        StateFormatException e = assertThrows(StateFormatException.class, () -> d.loadState(rec));
+        assertTrue(e.getMessage().contains("sense data too short"), e.getMessage());
+        assertFalse(d.unitAttentionPending());
+        // The embedder may change the medium of a machine whose load failed.
+        d.changeMedium(new MemoryBackend(new byte[2048 * 8], true));
+        Res r = run(d, 0x00);
+        assertEquals(6, r.key());
+        assertEquals(0x28, r.asc());
+        // After a reset REQUEST SENSE reports the reset's unit attention.
+        d.reset();
+        r = run(d, 0x03, 1, 0, 0, 8, 0);
+        assertEquals(2, r.status);
+        assertEquals(6, r.key());
+        assertEquals(0x29, r.asc());
     }
 
     @Test

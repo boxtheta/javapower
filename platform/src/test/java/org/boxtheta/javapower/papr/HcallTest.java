@@ -106,6 +106,21 @@ class HcallTest {
         assertEquals(H.CONTINUE, r.hcall(H.JOIN)); // the last CPU cannot join
     }
 
+    /**
+     * An SLB shadow buffer whose address has the top bit set and that wraps past the end of the
+     * address space crosses a page: the page check treats the address as unsigned.
+     */
+    @Test
+    void slbShadowAddressIsUnsigned() {
+        Rig r = new Rig();
+        long vpa = 0x20000;
+        r.mem.write16be(vpa + 4, 640);
+        assertEquals(H.SUCCESS, r.hcall(H.REGISTER_VPA, 0x0000200000000000L, 0, vpa));
+        // The size field of a buffer at -4 is read from real address 0.
+        r.mem.write32be(0, 16);
+        assertEquals(H.PARAMETER, r.hcall(H.REGISTER_VPA, 0x0000600000000000L, 0, -4L));
+    }
+
     @Test
     void registerVpaSlbShadowDtl() {
         Rig r = new Rig();

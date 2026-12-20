@@ -236,6 +236,22 @@ public final class Main {
                 c.start(scsiDrives);
                 System.err.printf("[javapower] media control on %s%n", c.address());
             }
+            // Before a load: the timebase and decrementer of a loaded state are converted to
+            // the clock and icount shift the CPUs have then.
+            for (Interpreter interp : emu.interpreters()) {
+                int n = interp.state().index;
+                interp.icountShift = icountShift;
+                // Compilation tiers (for debugging; results are identical either way).
+                interp.compileBlocks = !jit.equals("off");
+                interp.compileRegions = jit.equals("regions");
+                interp.shareCode = shareCode;
+                interp.unimplementedHook = (s, pc, insn, key) -> System.err.printf(
+                        "[cpu%d] unimplemented %s insn=%08x pc=%x msr=%x%n", n, key, insn, pc, s.msr);
+                if (logInterrupts) {
+                    interp.interruptHook = (s, vector, srr0) -> System.err.printf(
+                            "[cpu%d] interrupt %x srr0=%x icount=%d%n", n, vector, srr0, s.icount);
+                }
+            }
             if (loadState != null) {
                 long t0 = System.nanoTime();
                 try (InputStream in = open(loadState)) {
@@ -256,20 +272,6 @@ public final class Main {
                         Thread.currentThread().interrupt();
                     }
                 }, "javapower-save-on-exit"));
-            }
-            for (Interpreter interp : emu.interpreters()) {
-                int n = interp.state().index;
-                interp.icountShift = icountShift;
-                // Compilation tiers (for debugging; results are identical either way).
-                interp.compileBlocks = !jit.equals("off");
-                interp.compileRegions = jit.equals("regions");
-                interp.shareCode = shareCode;
-                interp.unimplementedHook = (s, pc, insn, key) -> System.err.printf(
-                        "[cpu%d] unimplemented %s insn=%08x pc=%x msr=%x%n", n, key, insn, pc, s.msr);
-                if (logInterrupts) {
-                    interp.interruptHook = (s, vector, srr0) -> System.err.printf(
-                            "[cpu%d] interrupt %x srr0=%x icount=%d%n", n, vector, srr0, s.icount);
-                }
             }
             Thread status = statusSecs > 0 ? startStatus(emu, statusSecs) : null;
             Machine.ShutdownReason why;

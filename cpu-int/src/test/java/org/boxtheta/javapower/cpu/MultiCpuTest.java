@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.boxtheta.javapower.core.CpuState;
 import org.boxtheta.javapower.core.DecodeTable;
@@ -176,6 +177,50 @@ class MultiCpuTest {
         runAll(cpus);
         assertEquals((long) n * iters, pm.read64le(DATA));
         assertEquals((long) n * iters, pm.read64le(DATA + 8));
+    }
+
+    /**
+     * The reservation lqarx takes holds the value it loaded: a store by another agent after the
+     * load makes the stqcx fail. Here the guest adds 1 to the first doubleword with lqarx/stqcx
+     * (ignoring failures) while a host thread keeps storing new values with a larger high word;
+     * a stqcx that succeeds against a newer value than the guest loaded brings the high word
+     * back below the one just stored.
+     */
+    @Test
+    void lqarxReservesTheValueItLoaded() throws Exception {
+        vectors();
+        Asm a = new Asm();
+        a.label("q").lqarx(6, 0, 3).addi(7, 7, 1).stqcx(6, 0, 3);
+        a.addi(4, 4, -1).cmpdi(4, 0).bne("q");
+        a.li(3, 0).sc1();
+        a.load(pm, 0x1000, true);
+        CpuDomain d = new CpuDomain(pm);
+        List<Interpreter> cpus = cpus(1, d);
+        cpus.get(0).state().pc = 0x1000;
+        cpus.get(0).state().gpr[3] = DATA;
+        cpus.get(0).state().gpr[4] = 10_000_000;
+        AtomicBoolean done = new AtomicBoolean();
+        long[] stale = new long[1];
+        Thread writer = new Thread(() -> {
+            for (long k = 1; !done.get(); k++) {
+                pm.write64le(DATA, k << 32);
+                for (int i = 0; i < 50; i++) {
+                    Thread.onSpinWait(); // give the guest time for a stqcx
+                }
+                if (pm.read64le(DATA) >>> 32 < k) {
+                    stale[0]++;
+                }
+            }
+        }, "test-writer");
+        writer.setDaemon(true);
+        writer.start();
+        try {
+            runAll(cpus);
+        } finally {
+            done.set(true);
+            writer.join(5000);
+        }
+        assertEquals(0, stale[0], "stqcx succeeded against a value lqarx did not return");
     }
 
     // ---- tlbie against translation ----------------------------------------------------------

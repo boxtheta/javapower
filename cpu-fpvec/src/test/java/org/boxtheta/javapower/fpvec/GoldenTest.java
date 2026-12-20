@@ -20,7 +20,7 @@ class GoldenTest {
         "selftest_be", "fparith", "fpfma", "fpconv", "fpcmp", "fpscr", "fpldst", "fpldst_be",
         "vmxint", "vmxperm", "vmxfp", "vmxcrypto", "vmxscr", "vmxldst", "vmxldst_be",
         "vsxarith", "vsxfma", "vsxcmp", "vsxcvt", "vsxperm", "vsxmove", "vsxldst", "vsxldst_be",
-        "qparith", "qpcvt", "qpcmp",
+        "qparith", "qpcvt", "qpcmp", "subnormcmp",
     };
 
     static DecodeTable table() {

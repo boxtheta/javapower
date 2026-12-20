@@ -43,6 +43,24 @@ import org.boxtheta.javapower.core.StateFormatException;
  * VIRTIO_F_ACCESS_PLATFORM: ring and buffer addresses are guest real addresses (QEMU's default,
  * which the stock drivers expect on pseries), not bus addresses through the TCE table.
  *
+ * <p><b>Broken devices.</b> As QEMU's {@code virtio_error}, an error the device cannot recover
+ * from breaks it: a malformed request (see {@link Virtqueue#pop}), rings that QEMU cannot map
+ * (one that starts in guest RAM and runs past its end, or runs past the top of the address
+ * space; also misaligned rings, which QEMU accepts), a {@code queue_enable} write other than 1,
+ * a queue size beyond the maximum, or {@link VirtioDevice#needsReset} (ignored while the status
+ * is 0). The error is detected
+ * when it happens: rings when the driver programs them (the legacy page frame number, the
+ * modern {@code queue_enable}, and every feature write while EVENT_IDX is in the driver's
+ * features, which makes the rings longer), requests when they are popped. With VERSION_1 in the
+ * driver's features the status gains DEVICE_NEEDS_RESET and, if DRIVER_OK is set, the ISR both
+ * its bits, the configuration generation advances and the interrupt is raised; without
+ * VERSION_1 nothing shows. A broken device ignores kicks, hands out no requests, drops
+ * completions and raises no interrupt (the ISR still records them); it stays broken, whatever
+ * the driver writes to the status (which, as in QEMU, may clear DEVICE_NEEDS_RESET), until the
+ * device is reset by a status write of 0, a legacy page frame number of 0, or a machine reset.
+ * The programmed rings stay in place: the queue reads as enabled and the legacy page frame
+ * number reads back. Rings wholly outside guest RAM are accepted, as QEMU accepts them.
+ *
  * <p>See {@link VirtioDevice} for what runs on which thread.
  */
 public final class VirtioPciDevice extends PciDevice {
@@ -107,6 +125,8 @@ public final class VirtioPciDevice extends PciDevice {
     private boolean legacyDriver;
     /** Byte order of legacy rings: that of the CPU that last reset the device. */
     private boolean legacyBig = true;
+    /** QEMU's {@code broken}: an error broke the device, until it is reset (see the class comment). */
+    private boolean broken;
 
     /**
      * The device on the transport as QEMU makes it by default on this bus: transitional if its
@@ -270,7 +290,7 @@ public final class VirtioPciDevice extends PciDevice {
     void attached(Phb p) {
         synchronized (lock) {
             for (Virtqueue q : queues) {
-                q.setMemory(p.memory());
+                q.setMemory(p.memory(), p.virtioBounce);
             }
         }
     }
@@ -293,13 +313,43 @@ public final class VirtioPciDevice extends PciDevice {
         }
     }
 
-    /**
-     * Whether the queues may be used: features negotiated (or a legacy driver), no reset
-     * pending. Under the lock.
-     */
+    /** Whether the queues may be used: the status allows it and the device is not broken. Under the lock. */
     boolean usable() {
+        return statusAllowsQueues() && !broken;
+    }
+
+    /** Whether the status allows the queues to be used: features negotiated (or a legacy driver), not FAILED. */
+    boolean statusAllowsQueues() {
         return ((status & VirtioDevice.STATUS_FEATURES_OK) != 0 || legacyDriver)
-                && (status & (VirtioDevice.STATUS_DEVICE_NEEDS_RESET | VirtioDevice.STATUS_FAILED)) == 0;
+                && (status & VirtioDevice.STATUS_FAILED) == 0;
+    }
+
+    /** Whether the device is broken (see the class comment). Any thread. */
+    boolean isBroken() {
+        synchronized (lock) {
+            return broken;
+        }
+    }
+
+    /**
+     * The driver's features as QEMU holds them: what a modern driver last wrote, less the bits
+     * not offered (QEMU takes each write at once, before FEATURES_OK), or what a legacy driver
+     * wrote. Under the lock.
+     */
+    private long guestFeatures() {
+        return legacyDriver ? negotiated : driverFeatures & offered;
+    }
+
+    /** Whether EVENT_IDX is in the driver's features, which makes the rings QEMU maps longer. Under the lock. */
+    boolean guestEventIdx() {
+        return (guestFeatures() & (1L << VirtioDevice.F_EVENT_IDX)) != 0;
+    }
+
+    void logOnce(String key, String detail) {
+        Phb p = phb();
+        if (p != null) {
+            p.log().once(key + "-" + slot(), this + ": " + detail);
+        }
     }
 
     /**
@@ -310,11 +360,13 @@ public final class VirtioPciDevice extends PciDevice {
         return (negotiated & (1L << VirtioDevice.F_VERSION_1)) == 0 && legacyBig;
     }
 
-    /** Set {@code bits} in the ISR status and raise the interrupt. */
+    /** Set {@code bits} in the ISR status and raise the interrupt, which a broken device does not. */
     void interrupt(int bits) {
         synchronized (lock) {
             isr |= bits;
-            setIrq(true);
+            if (!broken) {
+                setIrq(true);
+            }
         }
     }
 
@@ -329,24 +381,89 @@ public final class VirtioPciDevice extends PciDevice {
 
     void needsReset() {
         synchronized (lock) {
-            if ((status & VirtioDevice.STATUS_DEVICE_NEEDS_RESET) == 0 && status != 0) {
-                status |= VirtioDevice.STATUS_DEVICE_NEEDS_RESET;
-                interrupt(ISR_CONFIG);
+            // As before QEMU's rules were followed: ignored while the status is 0, so that a
+            // device's late report about a request from before a reset does not break the
+            // freshly reset device. Errors the transport detects follow QEMU at any status.
+            if (status != 0) {
+                error("the device reported an error");
             }
         }
     }
 
-    /** A queue met a malformed request: the device needs a reset. Under the lock. */
-    void brokenQueue(Virtqueue q, String why) {
-        Phb p = phb();
-        if (p != null) {
-            p.log().once("virtio-broken-" + slot(), this + ": " + q + ": " + why + "; the device needs a reset");
+    /** Whether a kick on {@code q} reaches the device. */
+    private boolean kickable(Virtqueue q) {
+        synchronized (lock) {
+            return q.kickable();
         }
-        needsReset();
+    }
+
+    /** A queue met a malformed request or rings it cannot map: the device is broken. Under the lock. */
+    void brokenQueue(Virtqueue q, String why) {
+        error(q + ": " + why);
+    }
+
+    /**
+     * The device breaks (see the class comment). With VERSION_1 in the driver's features the
+     * driver is told: DEVICE_NEEDS_RESET in the status (unless the error was met by the device
+     * on this thread in {@link VirtioDevice#statusWriting}: the status being written replaces it,
+     * as under QEMU) and, after DRIVER_OK, a configuration change with both ISR bits, which
+     * raises the interrupt only if the device was not broken yet. Under the lock.
+     */
+    private void error(String why) {
+        logOnce("virtio-broken", why + "; the device is broken until it is reset");
+        boolean firstError = !broken;
+        broken = true;
+        boolean visible = (guestFeatures() & (1L << VirtioDevice.F_VERSION_1)) != 0;
+        if (!visible) {
+            return;
+        }
+        if (!statusHookThreads.contains(Thread.currentThread())) {
+            status |= VirtioDevice.STATUS_DEVICE_NEEDS_RESET;
+        }
+        if ((status & VirtioDevice.STATUS_DRIVER_OK) == 0) {
+            return;
+        }
+        configGeneration = (configGeneration + 1) & 0xff;
+        isr |= ISR_QUEUE | ISR_CONFIG;
+        if (firstError) {
+            setIrq(true);
+        }
+    }
+
+    /**
+     * Check the rings of {@code q} as QEMU maps them when the driver programs them: misaligned
+     * rings, or rings QEMU cannot map, break the device. Under the lock.
+     */
+    private void checkRings(Virtqueue q) {
+        if (!q.aligned()) {
+            brokenQueue(q, String.format("rings at 0x%x, 0x%x, 0x%x are misaligned", q.desc, q.driver, q.device));
+        } else if (!q.ringsMappable(guestEventIdx())) {
+            brokenQueue(q, String.format("rings at 0x%x, 0x%x, 0x%x (%d entries) run past the end of guest RAM",
+                    q.desc, q.driver, q.device, q.size));
+        }
+    }
+
+    /** A feature write: with EVENT_IDX the rings are longer, and QEMU maps them again. Under the lock. */
+    private void featuresWritten() {
+        if (guestEventIdx()) {
+            for (Virtqueue q : queues) {
+                if (q.enabled) {
+                    checkRings(q);
+                }
+            }
+        }
     }
 
     /** Set by a load when requests saved in flight wait to be popped again. Guarded by lock. */
     private boolean announce;
+
+    /** After a load, once guest RAM is loaded: take the bounce buffer of the requests to pop again. */
+    @Override
+    void reserveAfterLoad() {
+        for (Virtqueue q : queues) {
+            q.reserveRedelivered();
+        }
+    }
 
     @Override
     void pump() {
@@ -355,12 +472,19 @@ public final class VirtioPciDevice extends PciDevice {
             if (!announce) {
                 return;
             }
-            announce = false;
+            // Queues the status keeps the device from just now are told later: the announcement
+            // stays until the device can use them, or a reset.
+            boolean later = false;
             for (Virtqueue q : queues) {
-                if (q.hasRedelivery() && q.enabled && usable()) {
-                    kick.add(q);
+                if (q.hasRedelivery() && q.enabled && q.desc != 0) {
+                    if (usable()) {
+                        kick.add(q);
+                    } else {
+                        later = true;
+                    }
                 }
             }
+            announce = later;
         }
         for (Virtqueue q : kick) {
             dev.queueNotified(q);
@@ -388,6 +512,8 @@ public final class VirtioPciDevice extends PciDevice {
             queueSelect = 0;
             isr = 0;
             announce = false;
+            broken = false;
+            resets++;
             for (Virtqueue q : queues) {
                 q.reset();
             }
@@ -442,7 +568,7 @@ public final class VirtioPciDevice extends PciDevice {
                 }
             } else if (off >= NOTIFY) {
                 int q = (off - NOTIFY) / NOTIFY_MULT;
-                if (q < queues.length && queues[q].isReady()) {
+                if (q < queues.length && kickable(queues[q])) {
                     dev.queueNotified(queues[q]);
                 }
             }
@@ -509,6 +635,7 @@ public final class VirtioPciDevice extends PciDevice {
                         legacyDriver = true;
                         long f = value & 0xffffffffL & offered;
                         negotiated = f;
+                        featuresWritten();
                         after = () -> dev.featuresAccepted(f);
                     }
                     case L_QUEUE_PFN -> {
@@ -520,18 +647,18 @@ public final class VirtioPciDevice extends PciDevice {
                             };
                         } else if (q != null) {
                             legacyDriver = true;
+                            // As in QEMU, moving the rings of a queue in use keeps its indices.
                             q.setLegacy((value & 0xffffffffL) << 12);
-                            if (q.ringsValid()) {
+                            if (!q.enabled) {
                                 q.enable();
-                            } else {
-                                brokenQueue(q, String.format("legacy rings at 0x%x are outside guest RAM", q.desc));
                             }
+                            checkRings(q);
                         }
                     }
                     case L_QUEUE_SEL -> queueSelect = v & 0xffff;
                     case L_QUEUE_NOTIFY -> {
                         int n = v & 0xffff;
-                        if (n < queues.length && queues[n].isReady()) {
+                        if (n < queues.length && kickable(queues[n])) {
                             Virtqueue nq = queues[n];
                             after = () -> dev.queueNotified(nq);
                         }
@@ -555,9 +682,9 @@ public final class VirtioPciDevice extends PciDevice {
             Virtqueue q = queueSelect < queues.length ? queues[queueSelect] : null;
             long v = switch (off) {
                 case 0x00 -> deviceFeatureSelect;
-                case 0x04 -> deviceFeatureSelect < 2 ? (offered >>> (32 * deviceFeatureSelect)) & 0xffffffffL : 0;
+                case 0x04 -> Integer.compareUnsigned(deviceFeatureSelect, 2) < 0 ? (offered >>> (32 * deviceFeatureSelect)) & 0xffffffffL : 0;
                 case 0x08 -> driverFeatureSelect;
-                case 0x0c -> driverFeatureSelect < 2 ? (driverFeatures >>> (32 * driverFeatureSelect)) & 0xffffffffL : 0;
+                case 0x0c -> Integer.compareUnsigned(driverFeatureSelect, 2) < 0 ? (driverFeatures >>> (32 * driverFeatureSelect)) & 0xffffffffL : 0;
                 case 0x10 -> NO_VECTOR;
                 case 0x12 -> queues.length;
                 case 0x14 -> status;
@@ -592,27 +719,34 @@ public final class VirtioPciDevice extends PciDevice {
                 case 0x00 -> deviceFeatureSelect = v;
                 case 0x08 -> driverFeatureSelect = v;
                 case 0x0c -> {
-                    if (driverFeatureSelect < 2 && (status & VirtioDevice.STATUS_FEATURES_OK) == 0) {
+                    // The selects are unsigned, as in QEMU.
+                    if (Integer.compareUnsigned(driverFeatureSelect, 2) < 0
+                            && (status & VirtioDevice.STATUS_FEATURES_OK) == 0) {
                         int sh = 32 * driverFeatureSelect;
                         driverFeatures = (driverFeatures & ~(0xffffffffL << sh)) | ((value & 0xffffffffL) << sh);
+                        featuresWritten();
                     }
                 }
                 case 0x14 -> after = writeStatus(v & 0xff);
                 case 0x16 -> queueSelect = v & 0xffff;
                 case 0x18 -> {
                     int s = v & 0xffff;
-                    if (qWritable && s >= 1 && s <= q.maxSize() && Integer.bitCount(s) == 1) {
+                    if (q != null && s > q.maxSize() && s <= Virtqueue.MAX_SEGMENTS) {
+                        // QEMU's limit on queue sizes is 1024; above it a size is ignored.
+                        brokenQueue(q, "size " + s + " exceeds the maximum " + q.maxSize());
+                    } else if (qWritable && s >= 1 && s <= q.maxSize() && Integer.bitCount(s) == 1) {
                         q.size = s;
                     }
                 }
                 case 0x1c -> {
-                    if (q != null && !q.enabled && (v & 0xffff) == 1) {
-                        if (q.ringsValid()) {
+                    if (value != 1) {
+                        error("queue_enable written with " + value);
+                    } else if (q != null) {
+                        // Enabling again maps the same rings again (they cannot change while enabled).
+                        if (!q.enabled) {
                             q.enable();
-                        } else {
-                            brokenQueue(q, String.format("rings at 0x%x, 0x%x, 0x%x are misaligned or outside guest RAM",
-                                    q.desc, q.driver, q.device));
                         }
+                        checkRings(q);
                     }
                 }
                 case 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34 -> {
@@ -650,7 +784,20 @@ public final class VirtioPciDevice extends PciDevice {
         }
     }
 
-    /** A status write, under the lock; returns the device hook to call after releasing it, if any. */
+    /** Device resets so far; guarded by lock. */
+    private int resets;
+
+    /** Threads running {@link VirtioDevice#statusWriting} of this device just now; guarded by lock. */
+    private final java.util.List<Thread> statusHookThreads = new java.util.ArrayList<>(1);
+
+    /**
+     * A status write, under the lock; returns what to run after releasing it: the device hooks,
+     * then {@link VirtioDevice#statusWriting} (an error the device meets there does not set
+     * DEVICE_NEEDS_RESET, which the status being written replaces under QEMU), then
+     * {@link VirtioDevice#statusWritten}, then {@link VirtioDevice#queuesUsable} if the write
+     * let the device use its queues where it could not before. A device reset in between ends
+     * it.
+     */
     private Runnable writeStatus(int v) {
         if (v == 0) {
             return () -> {
@@ -658,8 +805,46 @@ public final class VirtioPciDevice extends PciDevice {
                 dev.reset();
             };
         }
+        boolean couldBefore = statusAllowsQueues() && !broken;
+        Runnable write = writeStatusBits(v);
+        int epoch = resets;
+        return () -> {
+            if (write != null) {
+                write.run();
+            }
+            Thread me = Thread.currentThread();
+            synchronized (lock) {
+                if (resets != epoch) {
+                    return;
+                }
+                statusHookThreads.add(me);
+            }
+            try {
+                dev.statusWriting();
+            } finally {
+                synchronized (lock) {
+                    statusHookThreads.remove(me);
+                }
+            }
+            boolean canNow;
+            synchronized (lock) {
+                if (resets != epoch) {
+                    return;
+                }
+                canNow = !couldBefore && statusAllowsQueues() && !broken;
+            }
+            dev.statusWritten();
+            if (canNow) {
+                dev.queuesUsable();
+            }
+        };
+    }
+
+    private Runnable writeStatusBits(int v) {
         int old = status;
-        int next = v | (old & VirtioDevice.STATUS_DEVICE_NEEDS_RESET);
+        // As in QEMU the driver writes the whole status: it may clear DEVICE_NEEDS_RESET (the
+        // device stays broken) or set it (which breaks nothing).
+        int next = v;
         Runnable after = null;
         if ((next & VirtioDevice.STATUS_FEATURES_OK) != 0 && (old & VirtioDevice.STATUS_FEATURES_OK) == 0) {
             // As QEMU: bits not offered are dropped, and VERSION_1 is not required (FreeBSD's
@@ -749,9 +934,28 @@ public final class VirtioPciDevice extends PciDevice {
                 dev.configSize(), d.isEmpty() ? "" : ", " + d);
     }
 
+    /**
+     * Tag of the optional section that holds the broken flag where the status does not tell it
+     * (see {@link #saveState}).
+     */
+    static final String SECTION_BROKEN = "BRKN";
+
+    /**
+     * The transport registers, each queue, the device's own state with its length, then
+     * optional sections, each a tag of four ASCII characters, a 32-bit length and the body, as
+     * in the {@code "PAPR"} record. They are written only when there is something in them, so a
+     * device that does not need one writes the state it always did. {@code "BRKN"} (one byte, 1
+     * or 0) holds the broken flag when it differs from DEVICE_NEEDS_RESET in the status; without
+     * the section a device is broken exactly when that bit is set, which is what states written
+     * before the flag existed mean.
+     */
     @Override
     protected void saveState(DataOutput out) throws IOException {
+        boolean brk;
+        int st;
         synchronized (lock) {
+            brk = broken;
+            st = status;
             out.writeInt(status);
             out.writeInt(deviceFeatureSelect);
             out.writeInt(driverFeatureSelect);
@@ -773,32 +977,53 @@ public final class VirtioPciDevice extends PciDevice {
         o.flush();
         out.writeInt(b.size());
         out.write(b.toByteArray());
+        if (brk != ((st & VirtioDevice.STATUS_DEVICE_NEEDS_RESET) != 0)) {
+            out.writeBytes(SECTION_BROKEN);
+            out.writeInt(1);
+            out.writeByte(brk ? 1 : 0);
+        }
     }
 
     @Override
     protected void loadState(DataInput in) throws IOException {
         synchronized (lock) {
-            status = in.readInt();
-            deviceFeatureSelect = in.readInt();
-            driverFeatureSelect = in.readInt();
-            driverFeatures = in.readLong();
-            negotiated = in.readLong();
-            queueSelect = in.readInt();
-            configGeneration = in.readInt();
-            isr = in.readInt();
-            legacyDriver = in.readBoolean();
-            legacyBig = in.readBoolean();
+            int st = in.readInt();
+            int dfs = in.readInt();
+            int drfs = in.readInt();
+            long df = in.readLong();
+            long neg = in.readLong();
+            int qs = in.readInt();
+            int gen = in.readInt();
+            int is = in.readInt();
+            boolean ld = in.readBoolean();
+            boolean lb = in.readBoolean();
+            // The values the registers can hold; a queue select indexes the queues.
+            if ((st & ~0xff) != 0 || (qs & ~0xffff) != 0 || (gen & ~0xff) != 0
+                    || (is & ~(ISR_QUEUE | ISR_CONFIG)) != 0) {
+                throw new StateFormatException(String.format("%s: bad saved status 0x%x, queue select %d, generation"
+                        + " %d or ISR 0x%x", this, st, qs, gen, is));
+            }
             if (in.readInt() != queues.length) {
                 throw new StateFormatException(this + ": saved with another number of virtqueues");
             }
+            status = st;
+            deviceFeatureSelect = dfs;
+            driverFeatureSelect = drfs;
+            driverFeatures = df;
+            negotiated = neg;
+            queueSelect = qs;
+            configGeneration = gen;
+            isr = is;
+            legacyDriver = ld;
+            legacyBig = lb;
             announce = false;
+            // Rings need not be in guest RAM: a broken device may hold any, and rings wholly
+            // outside RAM are used as QEMU uses them. Ring accesses outside RAM are dropped.
             for (Virtqueue q : queues) {
                 q.loadState(in);
-                if (q.enabled && !q.ringsValid()) {
-                    throw new StateFormatException(this + ": " + q + " has its rings outside guest RAM");
-                }
                 announce |= q.hasRedelivery();
             }
+            broken = (status & VirtioDevice.STATUS_DEVICE_NEEDS_RESET) != 0;
         }
         int n = in.readInt();
         if (n < 0 || n > org.boxtheta.javapower.core.StateOutput.MAX_RECORD) {
@@ -815,6 +1040,38 @@ public final class VirtioPciDevice extends PciDevice {
         if (bin.available() != 0) {
             throw new StateFormatException(this + ": " + bin.available() + " bytes of the virtio device's state left"
                     + " unread");
+        }
+        loadSections(in);
+    }
+
+    /** Read the optional sections that end the state (see {@link #saveState}). */
+    private void loadSections(DataInput in) throws IOException {
+        Boolean brk = null;
+        while (true) {
+            byte[] tag = new byte[4];
+            try {
+                tag[0] = in.readByte();
+            } catch (EOFException e) {
+                break;
+            }
+            in.readFully(tag, 1, 3);
+            String t = new String(tag, java.nio.charset.StandardCharsets.US_ASCII);
+            int len = in.readInt();
+            if (t.equals(SECTION_BROKEN) && brk == null && len == 1) {
+                int v = in.readUnsignedByte();
+                if (v > 1) {
+                    throw new StateFormatException(this + ": broken flag " + v);
+                }
+                brk = v == 1;
+            } else {
+                throw new StateFormatException(this + ": state section \"" + t.replaceAll("[^ -~]", "?") + "\" of " + len
+                        + " bytes that this version of javapower does not know");
+            }
+        }
+        if (brk != null) {
+            synchronized (lock) {
+                broken = brk;
+            }
         }
     }
 }

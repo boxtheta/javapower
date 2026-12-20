@@ -1706,6 +1706,9 @@ public final class Machine implements Hypervisor, AutoCloseable {
     public void cpuExecEnter(CpuState s) {
         s.prodded = false;
         bumpDispatchCounter(s, 0);
+        if (phb != null) {
+            phb.afterLoad();
+        }
         if (networksFrozen) {
             networksFrozen = false;
             for (LLan n : networks) {
@@ -2070,7 +2073,8 @@ public final class Machine implements Hypervisor, AutoCloseable {
                 return H.PARAMETER;
             }
             int size = mem.read32be(addr + 4);
-            if (Integer.compareUnsigned(size, 8) < 0 || addr / 4096 != (addr + (size & 0xffffffffL) - 1) / 4096) {
+            // Page numbers of unsigned addresses, as QEMU's target_ulong arithmetic gives them.
+            if (Integer.compareUnsigned(size, 8) < 0 || addr >>> 12 != (addr + (size & 0xffffffffL) - 1) >>> 12) {
                 return H.PARAMETER;
             }
             if (t.vpaAddr == 0) {
@@ -2773,7 +2777,7 @@ public final class Machine implements Hypervisor, AutoCloseable {
         casPreIsa3 = !ov1.test(OptionVector.OV1_PPC_3_00);
 
         byte[] blob = DeviceTree.blob(DeviceTree.build(this, false));
-        if (blob.length > bufSize) {
+        if (Long.compareUnsigned(blob.length, bufSize) > 0) { // target_ulong in QEMU
             log.warn("CAS device tree does not fit in the guest buffer");
             requestStop(ShutdownReason.FATAL, "CAS buffer too small");
             return H.NO_MEM;

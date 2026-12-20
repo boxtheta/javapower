@@ -46,6 +46,13 @@ final class Phb {
     private final List<PciDevice> devices = new ArrayList<>();
     /** Number of devices asserting each LSI; guarded by itself. */
     private final int[] lsiCount = new int[4];
+    /**
+     * Bytes of buffers outside guest RAM held by the virtio requests in flight: QEMU maps them
+     * through the bounce buffer of the machine's memory address space, which all its virtio
+     * devices share (see {@link Virtqueue#BOUNCE_LIMIT}). Not saved: requests in flight are
+     * popped, and take their share, again after a load.
+     */
+    final java.util.concurrent.atomic.AtomicLong virtioBounce = new java.util.concurrent.atomic.AtomicLong();
 
     Phb(MmioBus bus, TceTable tce, PhysicalMemory mem, Xics xics, PaprLog log) {
         this.bus = bus;
@@ -280,8 +287,31 @@ final class Phb {
         }
     }
 
+    /** Set by a load until {@link #afterLoad} has run. */
+    private volatile boolean loaded;
+
+    /**
+     * The first CPU entry or pump after a load, when guest RAM is loaded too: the devices take
+     * the resources the requests they will hand out again held when the state was saved (the
+     * virtio bounce buffer), before any device makes new requests. Any thread, no lock held.
+     */
+    void afterLoad() {
+        if (loaded) {
+            synchronized (devices) {
+                if (!loaded) {
+                    return;
+                }
+                for (PciDevice d : devices) {
+                    d.reserveAfterLoad();
+                }
+                loaded = false;
+            }
+        }
+    }
+
     /** Periodic work: let devices act on what a load left them. Any thread, no lock held. */
     void pump() {
+        afterLoad();
         for (PciDevice d : devices) {
             d.pump();
         }
@@ -425,5 +455,6 @@ final class Phb {
             }
         }
         recomputeLsis();
+        loaded = true;
     }
 }

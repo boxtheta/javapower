@@ -263,6 +263,59 @@ def g_vsxldst_be(rng):
     return vsx_ldst(rng, 25)
 
 
+DP_TINY = [0, 1 << 63, 1, (1 << 63) | 1, 2, 0x000FFFFFFFFFFFFF, 0x800FFFFFFFFFFFFF]
+SP_TINY = [0, 0x80000000, 1, 0x80000001, 2, 0x007FFFFF, 0x807FFFFF]
+
+
+def g_subnormcmp(rng):
+    """Compares and min/max on zeros and subnormals: scalar FP and VSX never flush them to zero,
+    whatever VSCR[NJ] says (StaleStatusTest replays these after a VMX operation under NJ=1)."""
+    cs = []
+    pairs = [(x, y) for x in range(len(DP_TINY)) for y in range(len(DP_TINY))]
+
+    def scalar(fmt, mn):
+        out = []
+        for x, y in pairs:
+            c = xop(rng, fmt, mn, "sd", 1, fps=fps_any)[0]
+            a, b = (int(r) for r in c.asm.split(" ", 1)[1].split(",")[-2:])
+            c.vsr[a] = (DP_TINY[x], rng.getrandbits(64))
+            c.vsr[b] = (DP_TINY[y], rng.getrandbits(64)) if b != a else c.vsr[a]
+            out.append(c)
+        return out
+
+    def vector(mn, esize):
+        out = []
+        pool = DP_TINY if esize == 8 else SP_TINY
+        for _ in pairs:
+            c = xop(rng, "tab", mn, "vd", 1, fps=fps_any)[0]
+            for r in (int(r) for r in c.asm.split(" ", 1)[1].split(",")[1:]):
+                c.vsr[r] = join_elems([rng.choice(pool) for _ in range(16 // esize)], esize * 8)
+            out.append(c)
+        return out
+
+    for mn in ("fcmpu", "fcmpo"):
+        for x, y in pairs:
+            bf = rng.randrange(8)
+            a, b = vregs(rng, 2)
+            a, b = a & 31, b & 31
+            c = base_case(rng, "%s %d, %d, %d" % (mn, bf, a, b))
+            c.vsr[a] = (DP_TINY[x], rng.getrandbits(64))
+            c.vsr[b] = (DP_TINY[y], rng.getrandbits(64)) if b != a else c.vsr[a]
+            cs.append(c)
+    for mn in ("xscmpeqdp", "xscmpgedp", "xscmpgtdp", "xsmaxcdp", "xsmincdp", "xsmaxjdp", "xsminjdp"):
+        cs += scalar("tab", mn)
+    for mn in ("xscmpodp", "xscmpudp"):
+        cs += scalar("Fab", mn)
+    for e, esize in (("dp", 8), ("sp", 4)):
+        for op in ("eq", "gt", "ge"):
+            cs += vector("xvcmp%s%s" % (op, e), esize)
+            cs += vector("xvcmp%s%s." % (op, e), esize)
+        xo7 = 123 if e == "dp" else 91
+        cs += raw_xx3(vector("xvcmpne" + e, esize), xo7)
+        cs += raw_xx3(vector("xvcmpne%s." % e, esize), xo7 | 0x80)
+    return cs
+
+
 GROUPS = {
     "vsxarith": g_vsxarith,
     "vsxfma": g_vsxfma,
@@ -272,4 +325,5 @@ GROUPS = {
     "vsxmove": g_vsxmove,
     "vsxldst": g_vsxldst,
     "vsxldst_be": g_vsxldst_be,
+    "subnormcmp": g_subnormcmp,
 }

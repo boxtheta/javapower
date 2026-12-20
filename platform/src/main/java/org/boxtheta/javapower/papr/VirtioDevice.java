@@ -55,7 +55,7 @@ public abstract class VirtioDevice {
     public static final int F_INDIRECT_DESC = 28;
     /** Feature bit 29: the transport supports the used_event and avail_event fields. */
     public static final int F_EVENT_IDX = 29;
-    /** Feature bit 32: virtio 1.x. The transport always offers it and requires it. */
+    /** Feature bit 32: virtio 1.x. The transport always offers it; like QEMU, it does not require it. */
     public static final int F_VERSION_1 = 32;
     /** Feature bits 24 to 40 belong to the transport; {@link #deviceFeatures} cannot offer them. */
     public static final long TRANSPORT_FEATURES = ((1L << 41) - 1) & ~((1L << 24) - 1);
@@ -144,6 +144,32 @@ public abstract class VirtioDevice {
     }
 
     /**
+     * The driver wrote a status that lets the device use its queues where the status before did
+     * not (FEATURES_OK newly set, say, or FAILED cleared): requests whose completion was refused
+     * with {@link VirtqueueRequest.Outcome#NOT_NOW} may be completed now. Called on the CPU
+     * thread that wrote the status, after the other status hooks, without the transport's lock.
+     * It may come when nothing waits. The default does nothing.
+     */
+    protected void queuesUsable() {
+    }
+
+    /**
+     * The driver is writing a status other than 0, which is in place but does not stand yet: an
+     * error the device meets here, on this thread, does not set DEVICE_NEEDS_RESET, since under
+     * QEMU the written value replaces the status afterwards. For the devices of this package;
+     * the default does nothing.
+     */
+    void statusWriting() {
+    }
+
+    /**
+     * The status the driver wrote (other than 0) stands, after {@link #driverReady} and
+     * {@link #statusWriting}. For the devices of this package; the default does nothing.
+     */
+    void statusWritten() {
+    }
+
+    /**
      * The guest kicked queue {@code q}: it has made requests available. The device may
      * {@linkplain Virtqueue#pop pop} them here or wake its own thread to do so. The default does
      * nothing.
@@ -201,7 +227,10 @@ public abstract class VirtioDevice {
         return (negotiatedFeatures() & (1L << bit)) != 0;
     }
 
-    /** The device status the driver wrote (with {@link #STATUS_DEVICE_NEEDS_RESET} if set). */
+    /**
+     * The device status the driver wrote, with {@link #STATUS_DEVICE_NEEDS_RESET} if the device
+     * set it since (see {@link #needsReset}).
+     */
     public final int status() {
         return transport().status();
     }
@@ -215,8 +244,15 @@ public abstract class VirtioDevice {
     }
 
     /**
-     * The device met an error it cannot recover from (for example a malformed request): set
-     * DEVICE_NEEDS_RESET and interrupt the driver, which resets the device. Any thread.
+     * The device met an error it cannot recover from (for example a malformed request): the
+     * device is broken until the driver or the machine resets it, as with QEMU's
+     * {@code virtio_error}. Its queues hand out no requests and take no completions, kicks are
+     * ignored, and a driver that negotiated {@link #F_VERSION_1} sees DEVICE_NEEDS_RESET in the
+     * status and, after DRIVER_OK, a configuration change interrupt. Ignored while the status is
+     * 0 (just after a reset, before the driver started): a late report about a request from
+     * before the reset must not break the reset device. The errors the transport detects itself
+     * (malformed requests, rings it cannot map) break the device at any status, as in QEMU. Any
+     * thread.
      */
     public final void needsReset() {
         transport().needsReset();

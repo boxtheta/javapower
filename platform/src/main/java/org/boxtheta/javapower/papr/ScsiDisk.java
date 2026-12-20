@@ -457,14 +457,20 @@ public final class ScsiDisk implements ScsiTarget {
             if (i != id || l != lun) {
                 throw in.corrupt("SCSI target " + i + ":" + l + " where " + id + ":" + lun + " was expected");
             }
-            unitAttention = in.readBytes(252);
-            lastSense = in.readBytes(252);
-            senseIsUa = in.readBoolean();
-            trayOpen = in.readBoolean();
-            trayLocked = in.readBoolean();
-            if ((unitAttention != null && unitAttention.length < 14) || (lastSense != null && lastSense.length < 14)) {
+            // Read and check everything before changing the drive.
+            byte[] ua = in.readBytes(252);
+            byte[] sense = in.readBytes(252);
+            boolean isUa = in.readBoolean();
+            boolean open = in.readBoolean();
+            boolean locked = in.readBoolean();
+            if ((ua != null && ua.length < 14) || (sense != null && sense.length < 14)) {
                 throw in.corrupt("SCSI target " + id + ":" + lun + ": sense data too short");
             }
+            unitAttention = ua;
+            lastSense = sense;
+            senseIsUa = isUa;
+            trayOpen = open;
+            trayLocked = locked;
             mediaEvent = MEDIA_EVENT_NONE;
         }
     }

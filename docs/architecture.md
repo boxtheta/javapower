@@ -223,33 +223,75 @@ in the order they were added, each into the lowest free slot.
   calls (`ibm,query-pe-dma-window` and the rest) still fail with a parameter error, so Linux uses
   that window instead of the 64-bit direct window QEMU would create.
 - The virtio PCI transport (`VirtioPciDevice`, virtio 1.1 section 4.1) builds what QEMU's
-  `virtio-*-pci,vectors=0` builds on a conventional PCI bus: one 16 KiB 64-bit BAR with the
-  common configuration, ISR, device configuration and notification areas (multiplier 4),
-  described by vendor capabilities plus the PCI configuration access capability. By default,
-  as in QEMU, a device type with a legacy interface is transitional: it also has the legacy
-  registers in I/O BAR 0 and the legacy device id; other types are modern only. It offers
-  VIRTIO_F_VERSION_1, RING_INDIRECT_DESC and RING_EVENT_IDX, not ACCESS_PLATFORM, so addresses
-  in the split rings are guest real addresses, as QEMU's virtio devices use by default and the
-  stock pseries drivers expect. As in QEMU, features the driver writes that were not offered
-  are dropped and VERSION_1 is not insisted on; without VERSION_1 the rings are in the legacy
-  byte order, that of the CPU that last reset the device (big-endian at a machine reset).
-  Linux uses the modern interface. FreeBSD uses the legacy interface of a transitional device;
-  its modern driver byte-swaps the registers twice on a big-endian kernel and so negotiates no
-  features and programs swapped ring addresses (under QEMU as well), which the transport
-  refuses as misaligned. The device-specific part is a `VirtioDevice`; `VirtioRng` is the
-  built-in one.
+  `virtio-*-pci,vectors=0` builds on a conventional PCI bus: one 16 KiB 64-bit BAR with the common
+  configuration, ISR, device configuration and notification areas (multiplier 4), described by
+  vendor capabilities plus the PCI configuration access capability. By default, as in QEMU, a
+  device type with a legacy interface is transitional: it also has the legacy registers in I/O BAR
+  0 and the legacy device id; other types are modern only. It offers VIRTIO_F_VERSION_1,
+  RING_INDIRECT_DESC and RING_EVENT_IDX, not ACCESS_PLATFORM, so addresses in the split rings are
+  guest real addresses, as QEMU's virtio devices use by default and the stock pseries drivers
+  expect. As in QEMU, features the driver writes that were not offered are dropped and VERSION_1
+  is not insisted on; without VERSION_1 the rings are in the legacy byte order, that of the CPU
+  that last reset the device (big-endian at a machine reset). Linux uses the modern interface.
+  FreeBSD uses the legacy interface of a transitional device; its modern driver byte-swaps the
+  registers twice on a big-endian kernel and so negotiates no features and programs swapped ring
+  addresses (under QEMU as well), which the transport refuses as misaligned. The device-specific
+  part is a `VirtioDevice`; `VirtioRng` is the built-in one, which works as QEMU's: only after
+  DRIVER_OK, on every kick and every status write, in rounds of the smaller of the device-writable
+  bytes available and 64 KiB, handed out over the requests it pops and announced to the driver
+  once per round. The count is kept in 32 bits and ends the moment it reaches 0xffffffff, later
+  requests neither counted nor checked. The bytes are counted while a status write is in place and
+  given out once it stands, so an error in handing them out leaves DEVICE_NEEDS_RESET set. A
+  request it filled while another CPU's status write kept it from its queues is completed, with
+  the same bytes, once the status lets it.
+- Errors and addresses outside RAM, as QEMU (whose virtio DMA goes to the machine's address
+  space): an error the device cannot recover from breaks it (QEMU's `virtio_error`) until it is
+  reset by the driver (status 0, or a legacy page frame number of 0) or the machine; other status
+  writes do not mend it. `VirtioDevice.needsReset` is ignored while the status is 0, so a device's
+  late report cannot break a freshly reset one; the errors the transport detects follow QEMU at
+  any status. A broken device ignores kicks, hands out no requests, drops completions and raises
+  no interrupt; with VERSION_1 in the driver's features the status gains DEVICE_NEEDS_RESET and,
+  after DRIVER_OK, a configuration interrupt with both ISR bits, and without it nothing shows.
+  Rings are checked when they are programmed (legacy page frame number, `queue_enable`, and
+  feature writes while EVENT_IDX makes them longer): one that starts in RAM and runs past its end,
+  or past 2^64, breaks the device, and so does a misaligned one (QEMU accepts those); one wholly
+  outside RAM is used, reads giving 0 and writes dropped. A ring address of 0 is no ring: no
+  descriptor table or available ring leaves the queue empty, no used ring means completions are
+  not written and never free their place in the queue. Each request is checked when it is popped:
+  loops, bad heads and next indices, a pop with as many requests in flight as the queue has
+  entries, zero-length buffers, a readable buffer after a writable one, indirect tables of a bad
+  length or running past the end of RAM (one wholly outside RAM reads as zero-length buffers). The
+  available index running ahead by more than the queue size is an error of the entropy device's
+  walk of the available requests, not of a pop, as in QEMU. Only the head may refer to an indirect
+  table, with or without the feature. Buffers may lie outside RAM: those parts read 0 and take no
+  writes (a buffer running past 2^64 continues at address 0), and they hold QEMU's bounce buffer,
+  4096 bytes for the whole machine (`Phb.virtioBounce`), until the request is completed or
+  dropped. A buffer is taken in pieces from its start: in RAM directly, outside it from what is
+  left of the bounce buffer; a piece that finds none left breaks the device. After a load the
+  requests to pop again take back their share at the first CPU entry or pump. MMIO is not reached
+  from rings or buffers (QEMU would access the region).
 - Threads and locks: each transport has one lock guarding its registers and every virtqueue;
-  `Virtqueue` and `VirtqueueRequest` take it for each call and read or write guest RAM under
-  it, so a device reset (which takes it) never races a copy into memory the guest reclaims, and
+  `Virtqueue` and `VirtqueueRequest` take it for each call and read or write guest RAM under it,
+  so a device reset (which takes it) never races a copy into memory the guest reclaims, and
   requests popped before a reset are stale afterwards. Device hooks are called without it, so a
-  device may take its own locks and call back into the transport. The lock order is machine
-  lock, device configuration lock, transport lock, INTx lock, bridge LSI lock, XICS.
+  device may take its own locks and call back into the transport. The lock order is machine lock,
+  device configuration lock, a device's own lock, transport lock, INTx lock, bridge LSI lock,
+  XICS. Only a reset makes a request stale: while the driver's status keeps the device from its
+  queues a request waits (`VirtqueueRequest.tryComplete` says `NOT_NOW`), and
+  `VirtioDevice.queuesUsable` tells the device when the status lets it complete again; a device
+  records a waiting request and completes it there under a lock of its own, so that the call
+  cannot slip between the refusal and the recording.
 - Saved state: a `"PCI "` record after `"PAPR"`, only when there are PCI devices, holds each
   device's configuration space, interrupt level and own state (for virtio: the transport
-  registers, each queue's addresses and indices, and the device's state). Requests popped and
-  not completed are saved as to be popped again; after a load `Machine.pump` tells the device
-  once the guest runs, since RAM is loaded after the platform. The hardware description gains a
-  `"PCI "` section (slot, model, ids, class, pin, BARs and the device's own description).
+  registers, each queue's addresses and indices, and the device's state, then optional tagged
+  sections as in the `"PAPR"` record: `"BRKN"`, one byte, holds the broken flag when it differs
+  from DEVICE_NEEDS_RESET in the status, which otherwise stands for it). Requests popped and not
+  completed are saved as to be popped again; after a load `Machine.pump` tells the device once the
+  guest runs, since RAM is loaded after the platform, and the status lets the device use the
+  queue. The places requests take in a queue are not saved but derived from the indices (those
+  without a used ring keep theirs, as under QEMU). Rings need not lie in RAM. The hardware
+  description gains a `"PCI "` section (slot, model, ids, class, pin, BARs and the device's own
+  description).
 
 ## Library API
 

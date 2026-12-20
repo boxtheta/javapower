@@ -213,6 +213,12 @@ class MultiCpuTest {
      * round number, then V. A value older than the round number means a stale translation
      * survived the flush. With {@code local}, the writer uses tlbiel instead, which does not
      * reach the other CPUs: then stale reads must show up (the test can see them).
+     *
+     * <p>The writer orders the page's new value before the PTE that maps it with lwsync, as
+     * Linux's smp_wmb does before it sets a PTE: without it the two stores may become visible
+     * in either order (on POWER, and on a host with weakly ordered stores such as Arm), and a
+     * reader that walks the table between them reads the next round's page while it still holds
+     * the value of 16 rounds before.
      */
     long tlbieRace(boolean local, int readers, int rounds) throws Exception {
         vectors();
@@ -223,6 +229,7 @@ class MultiCpuTest {
         w.label("loop");
         w.andiDot(6, 3, 15).sldi(6, 6, 12).add(6, 6, 24);
         w.std(3, 0, 6);
+        w.lwsync();
         w.or(7, 6, 26).stdbrx(7, 0, 25);
         w.ptesync();
         if (local) {
